@@ -1,95 +1,34 @@
 import { NextRequest, NextResponse } from 'next/server';
 import crypto from 'crypto';
+import {
+  ShopifyOrder,
+  resolveOrderGid,
+  getExistingVariantQuantity,
+  addVariantToOrder
+} from '@/app/lib/shopify-order-edit';
 
 // This is a webhook handler for the "checkout/completed" or "orders/create" events
-// It detects when a qualifying purchase is made and adds a free item directly to the order
-// for fulfillment rather than just flagging it
+// It detects when a qualifying purchase is made and adds a replacement pack directly
+// to the order for fulfillment rather than just flagging it.
 
-// This will eventually be populated from environment variables
 const SHOPIFY_WEBHOOK_SECRET = process.env.SHOPIFY_WEBHOOK_SECRET || '';
-const TRIGGER_VARIANT_IDS = (process.env.TRIGGER_VARIANT_IDS || '').split(',');
-const OG_VARIANT_ID = process.env.OG_VARIANT_ID || '';
-const SHOPIFY_ADMIN_API_KEY = process.env.SHOPIFY_ADMIN_API_KEY || '';
-const SHOPIFY_STORE_DOMAIN = process.env.SHOPIFY_STORE_DOMAIN || '';
 const BYPASS_WEBHOOK_VERIFICATION = process.env.BYPASS_WEBHOOK_VERIFICATION === 'true';
 
-// TypeScript interfaces for Shopify checkout data
-interface LineItem {
-  variant_id: string | number;
-  product_id?: string | number;
-  quantity: number;
-  [key: string]: unknown;
-}
-
-interface ShopifyOrder {
-  id: string | number;
-  admin_graphql_api_id?: string;
-  order_number: string | number;
-  line_items: LineItem[];
-  [key: string]: unknown;
-}
-
-interface AdminApiResponse {
-  data?: {
-    orderEditBegin?: {
-      calculatedOrder: {
-        id: string;
-      };
-      userErrors: Array<{
-        field: string | null;
-        message: string;
-      }>;
-    };
-    orderEditAddVariant?: {
-      calculatedLineItem: {
-        id: string;
-      };
-      userErrors: Array<{
-        field: string | null;
-        message: string;
-      }>;
-    };
-    orderEditSetQuantity?: {
-      calculatedLineItem: {
-        id: string;
-      };
-      userErrors: Array<{
-        field: string | null;
-        message: string;
-      }>;
-    };
-    orderEditAddLineItemDiscount?: {
-      calculatedLineItem: {
-        id: string;
-      };
-      userErrors: Array<{
-        field: string | null;
-        message: string;
-      }>;
-    };
-    orderEditCommit?: {
-      order: {
-        id: string;
-      };
-      userErrors: Array<{
-        field: string | null;
-        message: string;
-      }>;
-    };
-  };
-  errors?: Array<{
-    message: string;
-    [key: string]: unknown;
-  }>;
-}
+// Expansion packs (e.g. Chaos, Mayhem): a pair shares one replacement pack.
+const TRIGGER_VARIANT_IDS = (process.env.TRIGGER_VARIANT_IDS || '').split(',');
+// Big Bundle products: each unit ordered always earns its own replacement pack.
+// Defaults to the known Big Bundle product ID; override via env if it changes.
+const BIG_BUNDLE_PRODUCT_IDS = (process.env.BIG_BUNDLE_PRODUCT_IDS || '8400639819984')
+  .split(',')
+  .map((id) => id.trim())
+  .filter(Boolean);
+// The variant of the replacement (OG) pack that gets added to qualifying orders.
+const OG_VARIANT_ID = process.env.OG_VARIANT_ID || '';
 
 /**
  * Verifies that the webhook request is genuinely from Shopify
  */
-function verifyShopifyWebhook(
-  body: string,
-  hmacHeader: string | null
-): boolean {
+function verifyShopifyWebhook(body: string, hmacHeader: string | null): boolean {
   // If in development mode and bypass is enabled, skip verification
   if (BYPASS_WEBHOOK_VERIFICATION) {
     console.warn('⚠️ Webhook verification bypassed - NEVER use this in production!');
@@ -103,275 +42,66 @@ function verifyShopifyWebhook(
     .update(body)
     .digest('base64');
 
-  return crypto.timingSafeEqual(
-    Buffer.from(generatedHash),
-    Buffer.from(hmacHeader)
+  return crypto.timingSafeEqual(Buffer.from(generatedHash), Buffer.from(hmacHeader));
+}
+
+/**
+ * Computes how many replacement (OG) packs an order qualifies for, based purely
+ * on the customer-purchased products in the order.
+ *
+ * Expansion packs (e.g. Chaos, Mayhem): a Chaos + Mayhem pair shares one
+ * replacement pack, so these contribute the MAX quantity across pack types.
+ *
+ * Big Bundles: every Big Bundle unit always earns its own replacement pack, so
+ * these contribute their SUMMED quantity.
+ *
+ * The two contributions are added together.
+ *
+ * Examples:
+ *   2 Chaos + 1 Mayhem                 -> max(2,1)        = 2
+ *   1 Chaos + 1 Mayhem                 -> max(1,1)        = 1
+ *   2 Chaos + 3 Mayhem                 -> max(2,3)        = 3
+ *   2 Big Bundles + 3 Mayhem + 1 Chaos -> 2 + max(3,1)   = 5
+ */
+function getDesiredReplacementQuantity(order: ShopifyOrder): number {
+  if (!order.line_items || !Array.isArray(order.line_items)) {
+    return 0;
+  }
+
+  // Sum quantities per expansion pack type (a pack type may span multiple line items)
+  const expansionQtyByPack: Record<string, number> = {};
+  let bigBundleQty = 0;
+
+  for (const item of order.line_items) {
+    const productId = item.product_id ? String(item.product_id) : '';
+    if (!productId) continue;
+    const qty = typeof item.quantity === 'number' ? item.quantity : 0;
+
+    if (TRIGGER_VARIANT_IDS.includes(productId)) {
+      expansionQtyByPack[productId] = (expansionQtyByPack[productId] || 0) + qty;
+    } else if (BIG_BUNDLE_PRODUCT_IDS.includes(productId)) {
+      bigBundleQty += qty;
+    }
+  }
+
+  const expansionQtys = Object.values(expansionQtyByPack);
+  const expansionTotal = expansionQtys.length > 0 ? Math.max(...expansionQtys) : 0;
+  const total = expansionTotal + bigBundleQty;
+
+  console.log(
+    `Desired replacement quantity: expansion(max)=${expansionTotal}, bigBundles(sum)=${bigBundleQty}, total=${total}`
   );
-}
-
-/**
- * Checks if an order contains any of the trigger variant IDs
- */
-function hasTriggerProduct(order: ShopifyOrder): boolean {
-  if (!order.line_items || !Array.isArray(order.line_items) || TRIGGER_VARIANT_IDS.length === 0) {
-    return false;
-  }
-
-  console.log('Checking for trigger products. Configured trigger IDs:', TRIGGER_VARIANT_IDS);
-  
-  for (const item of order.line_items) {
-    console.log(`Line item product_id: ${item.product_id}, checking if in trigger list`);
-    if (item.product_id && TRIGGER_VARIANT_IDS.includes(String(item.product_id))) {
-      console.log(`Found matching trigger product: ${item.product_id}`);
-      return true;
-    }
-  }
-  
-  return false;
-}
-
-/**
- * Checks if an order already contains the OG Pack
- */
-function hasOGPack(order: ShopifyOrder): boolean {
-  if (!order.line_items || !Array.isArray(order.line_items) || !OG_VARIANT_ID) {
-    return false;
-  }
-
-  console.log(`Checking if order already has OG Pack (ID: ${OG_VARIANT_ID})`);
-  
-  for (const item of order.line_items) {
-    // Check both product_id and variant_id since either could match
-    if ((item.product_id && String(item.product_id) === OG_VARIANT_ID) || 
-        (item.variant_id && String(item.variant_id) === OG_VARIANT_ID)) {
-      console.log(`Order already has OG Pack`);
-      return true;
-    }
-  }
-  
-  return false;
-}
-
-/**
- * Adds the free item directly to the order using Admin API and Order Edit operations
- */
-async function addFreeItemToOrder(order: ShopifyOrder): Promise<AdminApiResponse | null> {
-  if (!SHOPIFY_ADMIN_API_KEY || !OG_VARIANT_ID) {
-    console.error('Missing required environment variables for API call');
-    return null;
-  }
-
-  const graphqlEndpoint = `https://${SHOPIFY_STORE_DOMAIN}/admin/api/2024-04/graphql.json`;
-  
-  // We need to ensure we're using the correct order ID format
-  console.log('Raw order details:');
-  console.log('- id:', order.id);
-  console.log('- admin_graphql_api_id:', order.admin_graphql_api_id);
-  console.log('- order_number:', order.order_number);
-  
-  // The ID value must be the GID format or it won't work
-  let orderGid = order.admin_graphql_api_id;
-  
-  // If we don't have the GID format ID, try to construct it
-  if (!orderGid || !orderGid.startsWith('gid://')) {
-    const numericId = order.id;
-    if (numericId) {
-      orderGid = `gid://shopify/Order/${numericId}`;
-    }
-  }
-  
-  if (!orderGid) {
-    console.error('Unable to determine order GID from order data:', order);
-    throw new Error('Unable to determine order GID');
-  }
-  
-  console.log(`Using order GID: ${orderGid}`);
-  
-  try {
-    // Step 1: Begin an order edit session using the format from the docs
-    console.log('Starting order edit session');
-    const beginEditMutation = `
-      mutation orderEditBegin($id: ID!) {
-        orderEditBegin(id: $id) {
-          calculatedOrder {
-            id
-          }
-          userErrors {
-            field
-            message
-          }
-        }
-      }
-    `;
-
-    const beginEditResponse = await fetch(graphqlEndpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Shopify-Access-Token': SHOPIFY_ADMIN_API_KEY
-      },
-      body: JSON.stringify({
-        query: beginEditMutation,
-        variables: {
-          id: orderGid
-        }
-      })
-    });
-
-    if (!beginEditResponse.ok) {
-      const statusText = await beginEditResponse.text();
-      console.error(`HTTP error when beginning edit: ${beginEditResponse.status}, ${statusText}`);
-      throw new Error(`HTTP error! status: ${beginEditResponse.status}, details: ${statusText}`);
-    }
-
-    const beginEditResult = await beginEditResponse.json();
-    console.log('Begin edit response:', JSON.stringify(beginEditResult, null, 2));
-
-    if (beginEditResult.errors || (beginEditResult.data?.orderEditBegin?.userErrors && beginEditResult.data.orderEditBegin.userErrors.length > 0)) {
-      const errors = beginEditResult.errors || beginEditResult.data?.orderEditBegin?.userErrors;
-      console.error('Error beginning order edit:', JSON.stringify(errors));
-      throw new Error('Error beginning order edit: ' + JSON.stringify(errors));
-    }
-
-    if (!beginEditResult.data?.orderEditBegin?.calculatedOrder?.id) {
-      console.error('No calculatedOrder ID returned:', JSON.stringify(beginEditResult));
-      throw new Error('No calculatedOrder ID returned from orderEditBegin mutation');
-    }
-
-    const calculatedOrderId = beginEditResult.data.orderEditBegin.calculatedOrder.id;
-    console.log(`Order edit session created with calculatedOrder ID: ${calculatedOrderId}`);
-
-    // Step 2: Add the variant to the order
-    // Ensure variant ID is in the correct format
-    const variantGid = /^gid:\/\/shopify\/ProductVariant\//.test(OG_VARIANT_ID)
-      ? OG_VARIANT_ID
-      : `gid://shopify/ProductVariant/${OG_VARIANT_ID}`;
-      
-    console.log(`Adding variant with GID: ${variantGid}`);
-
-    const addVariantMutation = `
-      mutation orderEditAddVariant($id: ID!, $quantity: Int!, $variantId: ID!) {
-        orderEditAddVariant(
-          id: $id,
-          variantId: $variantId,
-          quantity: $quantity
-        ) {
-          calculatedLineItem {
-            id
-          }
-          userErrors {
-            field
-            message
-          }
-        }
-      }
-    `;
-
-    const addVariantResponse = await fetch(graphqlEndpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Shopify-Access-Token': SHOPIFY_ADMIN_API_KEY
-      },
-      body: JSON.stringify({
-        query: addVariantMutation,
-        variables: {
-          id: calculatedOrderId,
-          variantId: `gid://shopify/ProductVariant/44537880871120`,
-          quantity: 1
-        }
-      })
-    });
-
-    if (!addVariantResponse.ok) {
-      const statusText = await addVariantResponse.text();
-      console.error(`HTTP error when adding variant: ${addVariantResponse.status}, ${statusText}`);
-      throw new Error(`HTTP error! status: ${addVariantResponse.status}, details: ${statusText}`);
-    }
-
-    const addVariantResult = await addVariantResponse.json();
-    console.log('Add variant response:', JSON.stringify(addVariantResult, null, 2));
-
-    if (addVariantResult.errors || (addVariantResult.data?.orderEditAddVariant?.userErrors && addVariantResult.data.orderEditAddVariant.userErrors.length > 0)) {
-      const errors = addVariantResult.errors || addVariantResult.data?.orderEditAddVariant?.userErrors;
-      console.error('Error adding variant to order:', JSON.stringify(errors));
-      throw new Error('Error adding variant to order: ' + JSON.stringify(errors));
-    }
-
-    if (!addVariantResult.data?.orderEditAddVariant?.calculatedLineItem?.id) {
-      console.error('No calculatedLineItem ID returned:', JSON.stringify(addVariantResult));
-      throw new Error('No calculatedLineItem ID returned from orderEditAddVariant mutation');
-    }
-
-    // Step 5: Commit the changes to the order
-    console.log('Committing order edit changes');
-    const commitMutation = `
-      mutation orderEditCommit($id: ID!, $notifyCustomer: Boolean!, $staffNote: String) {
-        orderEditCommit(
-          id: $id,
-          notifyCustomer: $notifyCustomer,
-          staffNote: $staffNote
-        ) {
-          order {
-            id
-          }
-          userErrors {
-            field
-            message
-          }
-        }
-      }
-    `;
-
-    const commitResponse = await fetch(graphqlEndpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Shopify-Access-Token': SHOPIFY_ADMIN_API_KEY
-      },
-      body: JSON.stringify({
-        query: commitMutation,
-        variables: {
-          id: calculatedOrderId,
-          notifyCustomer: false,
-          staffNote: "Added free promotional item"
-        }
-      })
-    });
-
-    if (!commitResponse.ok) {
-      const statusText = await commitResponse.text();
-      console.error(`HTTP error when committing edit: ${commitResponse.status}, ${statusText}`);
-      throw new Error(`HTTP error! status: ${commitResponse.status}, details: ${statusText}`);
-    }
-
-    const commitResult = await commitResponse.json();
-    console.log('Commit response:', JSON.stringify(commitResult, null, 2));
-
-    if (commitResult.errors || (commitResult.data?.orderEditCommit?.userErrors && commitResult.data.orderEditCommit.userErrors.length > 0)) {
-      const errors = commitResult.errors || commitResult.data?.orderEditCommit?.userErrors;
-      console.error('Error committing order edit:', JSON.stringify(errors));
-      throw new Error('Error committing order edit: ' + JSON.stringify(errors));
-    }
-
-    console.log('Successfully added free item to order');
-    return commitResult;
-  } catch (error) {
-    console.error('Error adding free item to order:', error);
-    return null;
-  }
+  return total;
 }
 
 export async function POST(request: NextRequest) {
   try {
     // Get the request body as text to verify the HMAC
     const rawBody = await request.text();
-    
+
     // Verify webhook signature
     const hmacHeader = request.headers.get('x-shopify-hmac-sha256');
-    const isVerified = verifyShopifyWebhook(rawBody, hmacHeader);
-    
-    if (!isVerified) {
+    if (!verifyShopifyWebhook(rawBody, hmacHeader)) {
       console.error('Invalid webhook signature');
       return NextResponse.json({ error: 'Invalid webhook signature' }, { status: 401 });
     }
@@ -379,10 +109,7 @@ export async function POST(request: NextRequest) {
     // Parse the body after verification
     const order = JSON.parse(rawBody) as ShopifyOrder;
 
-    // Log order details for debugging
     console.log('Received order webhook for order #', order.order_number);
-    console.log('Admin GraphQL API ID:', order.admin_graphql_api_id);
-    
     if (order.line_items) {
       console.log(`Order contains ${order.line_items.length} line items`);
       order.line_items.forEach((item, index) => {
@@ -390,36 +117,52 @@ export async function POST(request: NextRequest) {
       });
     }
 
-    // Check if order contains a trigger product and doesn't already have the OG Pack
-    if (hasTriggerProduct(order) && !hasOGPack(order)) {
-      console.log('Trigger condition met, adding free item to order');
-      
-      // Add the free item directly to the order - passing the whole order object
-      const result = await addFreeItemToOrder(order);
-      
-      if (!result || result.errors) {
-        console.error('Error adding free item to order:', result?.errors || 'Unknown error');
-        return NextResponse.json(
-          { error: 'Failed to add free item to order', details: result?.errors || 'Unknown error' },
-          { status: 500 }
-        );
-      }
+    // How many replacement packs this order qualifies for, from purchased products.
+    const desiredQuantity = getDesiredReplacementQuantity(order);
 
-      return NextResponse.json(
-        { 
-          success: true, 
-          message: 'Free item added to order'
-        },
-        { status: 200 }
-      );
-    } else {
-      console.log('Trigger conditions not met:');
-      console.log('- Has trigger product:', hasTriggerProduct(order));
-      console.log('- Already has OG pack:', hasOGPack(order));
+    if (desiredQuantity <= 0) {
+      console.log('Order does not qualify for any replacement packs');
+      return NextResponse.json({ success: true, message: 'Webhook received' }, { status: 200 });
     }
 
-    // If conditions not met, just acknowledge receipt
-    return NextResponse.json({ success: true, message: 'Webhook received' }, { status: 200 });
+    // Reconcile against what's already on the order. Because Shopify can deliver
+    // the same order webhook more than once, we query the live order state and
+    // only add the difference — so duplicate deliveries never double-add.
+    const orderGid = resolveOrderGid(order);
+    const existingQuantity = await getExistingVariantQuantity(orderGid, OG_VARIANT_ID);
+    const quantityToAdd = desiredQuantity - existingQuantity;
+
+    if (quantityToAdd <= 0) {
+      console.log(
+        `Replacement packs already satisfied (have ${existingQuantity}, need ${desiredQuantity}); nothing to add`
+      );
+      return NextResponse.json(
+        { success: true, message: 'Replacement packs already satisfied' },
+        { status: 200 }
+      );
+    }
+
+    console.log(
+      `Adding ${quantityToAdd} replacement pack(s) (desired ${desiredQuantity}, existing ${existingQuantity})`
+    );
+
+    const result = await addVariantToOrder(orderGid, OG_VARIANT_ID, quantityToAdd, {
+      notifyCustomer: false,
+      staffNote: `Added ${quantityToAdd} replacement pack(s)`
+    });
+
+    if (!result || result.errors) {
+      console.error('Error adding replacement pack to order:', result?.errors || 'Unknown error');
+      return NextResponse.json(
+        { error: 'Failed to add replacement pack to order', details: result?.errors || 'Unknown error' },
+        { status: 500 }
+      );
+    }
+
+    return NextResponse.json(
+      { success: true, message: `Added ${quantityToAdd} replacement pack(s) to order` },
+      { status: 200 }
+    );
   } catch (error) {
     console.error('Error processing webhook:', error);
     return NextResponse.json(
@@ -427,4 +170,4 @@ export async function POST(request: NextRequest) {
       { status: 500 }
     );
   }
-} 
+}
